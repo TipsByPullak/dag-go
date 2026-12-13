@@ -1,3 +1,8 @@
+// Package worker is used to start threads in the background that pick up pending DAGs in the background
+// These threads spawn separate threads to start the tasks, not do them in their own threads.
+// This will start a publisher thread and multiple subscriber threads
+// It defines its Pool type for the worker pool and then uses its waitgroup to spin up threads to pick up DAGs in parallel
+// Not to be confused with
 package worker
 
 import (
@@ -59,6 +64,8 @@ func (wp *Pool) worker(ctx context.Context, logger *slog.Logger, id int) {
 		}
 		// Do the work (failures here are isolated to this job)
 		logger.InfoContext(ctx, "Worker processing job", "id", id, "workflowID", dag.WorkflowID)
+
+		_ = wp.Handler.StartWorkflow(ctx, logger, dag)
 		//if err := doWork(job); err != nil {
 		//	wp.store.UpdateStatus(job.ID, "failed")
 		//} else {

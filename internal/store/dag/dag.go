@@ -47,7 +47,7 @@ func (s *InMemoryStore) FindAvailable() *workflow.DAG {
 	for _, dag := range s.Dags {
 		dag.Mu.Lock()
 		if dag.State == workflow.PENDING {
-
+			dag.State = workflow.RUNNING
 			dag.Mu.Unlock()
 			return dag
 		}

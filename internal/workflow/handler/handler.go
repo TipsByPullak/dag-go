@@ -3,22 +3,23 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 
+	"github.com/TipsByPullak/phonepe-coding-round/constants"
 	"github.com/TipsByPullak/phonepe-coding-round/internal/request"
 	"github.com/TipsByPullak/phonepe-coding-round/internal/response"
 	"github.com/TipsByPullak/phonepe-coding-round/internal/store"
-	"github.com/TipsByPullak/phonepe-coding-round/internal/store/idempotency"
 	"github.com/TipsByPullak/phonepe-coding-round/internal/workflow"
+	"github.com/TipsByPullak/phonepe-coding-round/internal/workflow/publisher"
 	"github.com/TipsByPullak/phonepe-coding-round/internal/workflow/validate"
 )
 
 type Handler struct {
-	logger           *slog.Logger
-	Storage          *store.Store
-	IdempotencyStore *idempotency.InMemoryStore
-	Validator        *validate.Validator
+	logger    *slog.Logger
+	storage   *store.Store
+	Validator *validate.Validator
 }
 
 func NewHandler(logger *slog.Logger) *Handler {
@@ -26,7 +27,7 @@ func NewHandler(logger *slog.Logger) *Handler {
 
 	return &Handler{
 		logger:    logger,
-		Storage:   newStorage,
+		storage:   newStorage,
 		Validator: validate.NewValidator(logger, newStorage),
 	}
 }
@@ -74,7 +75,7 @@ func (h *Handler) ExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check for idempotency
-	if ok := h.Storage.IdempotencyStore.CheckAndSet(req.IdempotencyKey, dag.WorkflowID); !ok {
+	if ok := h.storage.IdempotencyStore.CheckAndSet(req.IdempotencyKey, dag.WorkflowID); !ok {
 		http.Error(w, "Invalid Input: idempotency key already set", http.StatusBadRequest)
 		return
 	}
@@ -101,35 +102,81 @@ func (h *Handler) ExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(resp)
+	err = json.NewEncoder(w).Encode(resp)
+
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "Workflow response error", "id", dag.WorkflowID, "error", err)
+	}
 }
 
 func (h *Handler) ProcessDAGAndStore(ctx context.Context, dag *workflow.DAG) error {
 	for node, deps := range dag.Graph {
-		task := &workflow.Task{
-			Name:         node,
-			Dependencies: deps,
-			WorkflowID:   dag.WorkflowID,
-			State:        workflow.PENDING,
-		}
+		task := workflow.NewTask(ctx, h.logger, dag.WorkflowID, node, deps)
+		task.NumberOfDependencies.Store(uint64(len(task.Dependencies)))
 
-		err := h.Storage.TaskStore.Store(task)
+		err := h.storage.TaskStore.Store(task)
 		if err != nil {
 			return err
 		}
 	}
 
-	err := h.Storage.DAGStore.Store(dag)
+	err := h.storage.DAGStore.Store(dag)
 	if err != nil {
 		return err
 	}
-
-	h.logger.InfoContext(ctx, "DAGS state", "DAGStore", h.Storage.DAGStore.Dags)
 
 	h.logger.InfoContext(ctx, "DAG Stored", "DAG", dag)
 	return nil
 }
 
 func (h *Handler) GetDagForProcessing(_ context.Context) *workflow.DAG {
-	return h.Storage.DAGStore.FindAvailable()
+	return h.storage.DAGStore.FindAvailable()
+}
+
+func (h *Handler) StartWorkflow(ctx context.Context, logger *slog.Logger, dag *workflow.DAG) error {
+	if dag.State != workflow.RUNNING {
+		logger.ErrorContext(ctx, "Workflow started in Invalid state", "workflowID", dag.WorkflowID, "state", dag.State)
+		return fmt.Errorf("workflow %s started in invalid state %s", dag.WorkflowID, dag.State)
+	}
+
+	// jobs will be used to keep pushing workflow tasks to this for workers to work parallely whenever possible
+	// Buffering to the max number of tasks in a workflow for the worst case of parallelism
+	jobs := make(chan *workflow.Task, dag.NumberOfNodes)
+
+	// executionLog  will be used to actually the store the work log in a file
+	// This will also ensure that we make sure that all workers are free
+	executionLog := make(chan *workflow.Task, dag.NumberOfNodes)
+
+	// pubWg is the waitgroup for the publisher to finish
+	// without this getting over, we cannot close this worker
+	//pubWg := &sync.WaitGroup{}
+
+	h.startPublisher(ctx, dag, jobs)
+
+	for i := 1; i <= constants.DefaultNumberOfParallelTasks; i++ {
+		go h.consumeJob(dag, jobs, executionLog)
+	}
+
+	return nil
+}
+
+func (h *Handler) startPublisher(ctx context.Context, dag *workflow.DAG, jobs chan *workflow.Task) {
+	taskNames := make([]string, dag.NumberOfNodes)
+	i := 0
+	for node := range dag.Graph {
+		taskNames[i] = dag.WorkflowID + "|" + node
+		i++
+	}
+
+	p := publisher.NewPublisher(h.logger, dag.WorkflowID, h.storage, taskNames, jobs)
+	err := p.StartPublishing(ctx)
+
+	if err != nil {
+		h.logger.ErrorContext(ctx, "Publishing failed", "workflowID", dag.WorkflowID, "error", err)
+		return
+	}
+}
+
+func (h *Handler) consumeJob(dag *workflow.DAG, jobs chan *workflow.Task, log chan *workflow.Task) {
+
 }

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"uuid"
 
 	"github.com/TipsByPullak/phonepe-coding-round/internal/request"
@@ -24,10 +25,11 @@ type DAG struct {
 type Task struct {
 	Mu sync.RWMutex
 
-	WorkflowID   string   `json:"workflow_id"`
-	Name         string   `json:"id"`
-	Dependencies []string `json:"dependencies"`
-	State        string   `json:"state"`
+	WorkflowID           string        `json:"workflow_id"`
+	Name                 string        `json:"id"`
+	Dependencies         []string      `json:"dependencies"`
+	State                string        `json:"state"`
+	NumberOfDependencies atomic.Uint64 `json:"number_of_dependencies"`
 }
 
 const (
@@ -101,3 +103,7 @@ func NewTask(_ context.Context, _ *slog.Logger, workflowID string, name string, 
 		Dependencies: deps,
 	}
 }
+
+//func (dag *DAG) StartWorkflow(ctx context.Context, logger *slog.Logger) error {
+//
+//}
