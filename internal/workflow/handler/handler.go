@@ -111,12 +111,26 @@ func (h *Handler) ExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ProcessDAGAndStore(ctx context.Context, dag *workflow.DAG) error {
 	for node, deps := range dag.Graph {
+		h.logger.InfoContext(ctx, "ProcessDAGAndStore Debug", "node", node, "deps", deps)
 		task := workflow.NewTask(ctx, h.logger, dag.WorkflowID, node, deps)
-		task.NumberOfDependencies.Store(uint64(len(task.Dependencies)))
+		//task.NumberOfDependencies.Store(uint64(len(task.Dependencies))) : INCORRECT INCORRECT
 
 		err := h.storage.TaskStore.Store(task)
 		if err != nil {
 			return err
+		}
+	}
+
+	// update dependencies count
+	for node, deps := range dag.Graph {
+		for _, dep := range deps {
+			ctask, ok := h.storage.TaskStore.Get(dag.WorkflowID, dep)
+
+			if !ok {
+				return fmt.Errorf("Task %s not found in store", node)
+			}
+
+			ctask.NumberOfDependencies.Add(1)
 		}
 	}
 
@@ -151,10 +165,10 @@ func (h *Handler) StartWorkflow(ctx context.Context, logger *slog.Logger, dag *w
 	// without this getting over, we cannot close this worker
 	//pubWg := &sync.WaitGroup{}
 
-	h.startPublisher(ctx, dag, jobs)
+	go h.startPublisher(ctx, dag, jobs)
 
 	for i := 1; i <= constants.DefaultNumberOfParallelTasks; i++ {
-		go h.consumeJob(dag, jobs, executionLog)
+		go h.consumeJob(ctx, dag, jobs, executionLog)
 	}
 
 	return nil
@@ -177,6 +191,38 @@ func (h *Handler) startPublisher(ctx context.Context, dag *workflow.DAG, jobs ch
 	}
 }
 
-func (h *Handler) consumeJob(dag *workflow.DAG, jobs chan *workflow.Task, log chan *workflow.Task) {
+func (h *Handler) consumeJob(ctx context.Context, dag *workflow.DAG, jobs chan *workflow.Task, _ chan *workflow.Task) error {
 
+	select {
+	case task := <-jobs:
+		h.logger.InfoContext(ctx, "Received job", "workflowID", dag.WorkflowID, "id", task.Name)
+		task.Mu.Lock()
+		defer task.Mu.Unlock()
+
+		if task.State != workflow.SCHEDULED {
+			h.logger.WarnContext(ctx, "Job already picked", "workflowID", dag.WorkflowID, "id", task.Name)
+		}
+		task.State = workflow.RUNNING
+
+		for _, node := range task.Dependencies {
+			ctask, exists := h.storage.TaskStore.Get(task.WorkflowID, node)
+
+			ctask.Mu.Lock()
+			defer ctask.Mu.Unlock()
+
+			if !exists {
+				h.logger.ErrorContext(ctx, "Task does not exist", "workflowID", dag.WorkflowID, "id", ctask.Name)
+			}
+
+			ctask.NumberOfDependencies.CompareAndSwap(ctask.NumberOfDependencies.Load(), ctask.NumberOfDependencies.Load()-1)
+		}
+
+		task.State = workflow.SUCCEEDED
+
+		h.logger.InfoContext(ctx, "Completed job", "workflowID", dag.WorkflowID, "id", task.Name)
+
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

@@ -22,6 +22,8 @@ func (s *InMemoryStore) Store(task *workflow.Task) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.logger.Info("store called", "task", task.Name, "deps", task.Dependencies)
+
 	if _, ok := s.tasks[task.WorkflowID]; !ok {
 		s.tasks[task.WorkflowID] = make(map[string]*workflow.Task)
 	}
@@ -30,6 +32,7 @@ func (s *InMemoryStore) Store(task *workflow.Task) error {
 	}
 
 	s.tasks[task.WorkflowID][task.Name] = task
+	s.logger.Info("store complete", "store", s.tasks)
 
 	return nil
 }
